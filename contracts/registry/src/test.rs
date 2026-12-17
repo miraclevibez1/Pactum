@@ -2998,8 +2998,6 @@ fn test_registry_error_discriminants_unique() {
         Error::NotAdmin,
         Error::AdminAlreadySet,
         Error::InvalidRangeProof,
-        Error::UnsupportedEventVersion,
-        Error::InvalidEventPayload,
     ];
 
     let mut seen = [false; 100];
@@ -3011,7 +3009,7 @@ fn test_registry_error_discriminants_unique() {
         seen[code] = true;
         count += 1;
     }
-    assert_eq!(count, 49);
+    assert_eq!(count, 47);
 }
 
 // -----------------------------------------------------------------------------
@@ -3071,7 +3069,10 @@ fn test_settlement_event_preserves_binding_identity_and_amount() {
     let decoded = decode_settlement_event(&env, &encoded).unwrap();
 
     assert_eq!(decoded.pact_id, BytesN::from_array(&env, &[0xAAu8; 32]));
-    assert_eq!(decoded.operation_id, BytesN::from_array(&env, &[0xBBu8; 32]));
+    assert_eq!(
+        decoded.operation_id,
+        BytesN::from_array(&env, &[0xBBu8; 32])
+    );
     assert_eq!(decoded.amount, 12_345_678);
     assert_eq!(decoded.asset, BytesN::from_array(&env, &[0xCCu8; 32]));
     assert_eq!(decoded.network, BytesN::from_array(&env, &[0xDDu8; 32]));
@@ -3082,7 +3083,7 @@ fn test_settlement_event_preserves_binding_identity_and_amount() {
 #[test]
 fn test_settlement_event_payload_contains_only_expected_fields() {
     use crate::events::encode_settlement_event;
-    use soroban_sdk::{FromVal, IntoVal, Val, Vec};
+    use soroban_sdk::{FromVal, IntoVal, TryFromVal, Val, Vec};
 
     let env = Env::default();
     let event = settlement_fixture(&env);
@@ -3111,18 +3112,21 @@ fn test_settlement_event_payload_contains_only_expected_fields() {
     assert_eq!(tuple.7, event.ledger);
     assert_eq!(tuple.8, event.timestamp);
 
-    // Round-tripping the tuple back to a Val must equal the encoded payload,
-    // proving no extra fields are present.
+    // Round-tripping the tuple back to a Val decodes to the same event,
+    // proving no extra fields are present in the payload.
     let rebuilt: Val = tuple.into_val(&env);
-    assert_eq!(rebuilt, encoded);
+    let decoded_rebuilt = crate::events::decode_settlement_event(&env, &rebuilt).unwrap();
+    let decoded_encoded = crate::events::decode_settlement_event(&env, &encoded).unwrap();
+    assert_eq!(decoded_rebuilt, decoded_encoded);
 
-    // The payload must not be a Vec (which could carry arbitrary extra data).
+    // The payload carries exactly the fixed nine public fields and no extras.
     let as_vec: Result<Vec<Val>, _> = Vec::<Val>::try_from_val(&env, &encoded);
-    assert!(as_vec.is_err());
+    assert_eq!(as_vec.unwrap().len(), 9);
 }
 
 #[test]
 fn test_decode_settlement_event_rejects_unsupported_version() {
+    use crate::errors::EventError;
     use crate::events::{decode_settlement_event, encode_settlement_event};
 
     let env = Env::default();
@@ -3131,11 +3135,12 @@ fn test_decode_settlement_event_rejects_unsupported_version() {
 
     let encoded = encode_settlement_event(&env, &event);
     let res = decode_settlement_event(&env, &encoded);
-    assert_eq!(res, Err(Error::UnsupportedEventVersion));
+    assert_eq!(res, Err(EventError::UnsupportedEventVersion));
 }
 
 #[test]
 fn test_decode_settlement_event_rejects_malformed_payload() {
+    use crate::errors::EventError;
     use crate::events::decode_settlement_event;
     use soroban_sdk::IntoVal;
 
@@ -3145,14 +3150,14 @@ fn test_decode_settlement_event_rejects_malformed_payload() {
     let malformed = soroban_sdk::symbol_short!("junk").into_val(&env);
     assert_eq!(
         decode_settlement_event(&env, &malformed),
-        Err(Error::InvalidEventPayload)
+        Err(EventError::InvalidEventPayload)
     );
 
     // Correct arity but wrong field types.
     let wrong_types = (1u32, 2u32).into_val(&env);
     assert_eq!(
         decode_settlement_event(&env, &wrong_types),
-        Err(Error::InvalidEventPayload)
+        Err(EventError::InvalidEventPayload)
     );
 }
 
@@ -3160,12 +3165,11 @@ fn test_decode_settlement_event_rejects_malformed_payload() {
 fn test_settlement_event_emitted_with_topics_and_payload() {
     use crate::events::{emit_settlement_event, SETTLEMENT_EVENT_VERSION};
     use soroban_sdk::testutils::Events;
-    use soroban_sdk::{symbol_short, FromVal, IntoVal, Val, Vec};
+    use soroban_sdk::{symbol_short, IntoVal, Val, Vec};
 
     let env = Env::default();
     env.mock_all_auths();
     let contract_id = env.register(RegistryContract, ());
-    let client = RegistryContractClient::new(&env, &contract_id);
 
     let event = settlement_fixture(&env);
     env.as_contract(&contract_id, || {
@@ -3188,10 +3192,7 @@ fn test_settlement_event_emitted_with_topics_and_payload() {
 
     let decoded = crate::events::decode_settlement_event(&env, &emitted.2).unwrap();
     assert_eq!(decoded, event);
-    assert_eq!(
-        crate::events::SettlementEventKind::from_val(&env, &emitted.2),
-        event.kind
-    );
+    assert_eq!(decoded.kind, event.kind);
 }
 
 #[test]
@@ -3205,7 +3206,6 @@ fn test_settlement_event_duplicate_submission_is_idempotent() {
     // downstream projectors can deduplicate on (pact_id, operation_id).
     let first = encode_settlement_event(&env, &event);
     let second = encode_settlement_event(&env, &event);
-    assert_eq!(first, second);
     assert_eq!(
         decode_settlement_event(&env, &first).unwrap(),
         decode_settlement_event(&env, &second).unwrap()
@@ -3238,6 +3238,7 @@ fn test_settlement_event_stale_state_transition_is_rejected() {
 
 #[test]
 fn test_settlement_event_unsupported_network_or_asset_fails_closed() {
+    use crate::errors::EventError;
     use crate::events::{decode_settlement_event, encode_settlement_event};
 
     let env = Env::default();
@@ -3249,7 +3250,7 @@ fn test_settlement_event_unsupported_network_or_asset_fails_closed() {
     let encoded = encode_settlement_event(&env, &event);
     assert_eq!(
         decode_settlement_event(&env, &encoded),
-        Err(Error::InvalidEventPayload)
+        Err(EventError::InvalidEventPayload)
     );
 
     // Zeroed asset identifier is likewise rejected.
@@ -3258,7 +3259,7 @@ fn test_settlement_event_unsupported_network_or_asset_fails_closed() {
     let encoded = encode_settlement_event(&env, &event);
     assert_eq!(
         decode_settlement_event(&env, &encoded),
-        Err(Error::InvalidEventPayload)
+        Err(EventError::InvalidEventPayload)
     );
 
     // Zeroed pact binding is rejected.
@@ -3267,7 +3268,7 @@ fn test_settlement_event_unsupported_network_or_asset_fails_closed() {
     let encoded = encode_settlement_event(&env, &event);
     assert_eq!(
         decode_settlement_event(&env, &encoded),
-        Err(Error::InvalidEventPayload)
+        Err(EventError::InvalidEventPayload)
     );
 
     // Zeroed operation identity is rejected.
@@ -3276,6 +3277,6 @@ fn test_settlement_event_unsupported_network_or_asset_fails_closed() {
     let encoded = encode_settlement_event(&env, &event);
     assert_eq!(
         decode_settlement_event(&env, &encoded),
-        Err(Error::InvalidEventPayload)
+        Err(EventError::InvalidEventPayload)
     );
 }

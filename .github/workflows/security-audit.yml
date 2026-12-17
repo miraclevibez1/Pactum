@@ -74,7 +74,7 @@ jobs:
         working-directory: ${{ matrix.directory }}
         run: |
           echo "🔍 Running npm audit in ${{ matrix.directory }}..."
-          npm audit --omit=dev --audit-level=high
+          npm audit --omit=dev --audit-level=moderate
         continue-on-error: false
 
   cargo-audit:

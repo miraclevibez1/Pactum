@@ -106,15 +106,32 @@ pub enum Error {
     AdminAlreadySet = 46,
     /// The submitted zero-knowledge range proof did not verify.
     InvalidRangeProof = 47,
+}
+
+/// Errors raised by settlement lifecycle event encoding and decoding.
+///
+/// Kept as a separate contract-error enum because Soroban limits a single
+/// contract error enum's spec to 50 cases; the main [`Error`] enum is already
+/// at that ceiling.
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum EventError {
     /// The settlement lifecycle event schema version is not understood by this
     /// executable; the event must be rejected rather than guessed at.
     UnsupportedEventVersion = 48,
     /// A settlement lifecycle event payload is malformed, truncated, or its
     /// fields do not match the canonical pact binding / operation identity.
     InvalidEventPayload = 49,
-    /// The event schema version does not match the version pinned for the
-    /// pact binding, so the event cannot be attributed to the accepted pact.
-    EventVersionMismatch = 50,
+}
+
+/// Errors raised when pinning or verifying a provider implementation.
+///
+/// Split from [`Error`] to stay within Soroban's 50-case error enum spec limit.
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum ProviderError {
     /// No implementation identity (wasm hash) has been pinned for the provider,
     /// so its code cannot be verified and the operation fails closed.
     ProviderImplementationNotPinned = 51,

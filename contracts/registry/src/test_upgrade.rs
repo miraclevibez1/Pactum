@@ -13,10 +13,10 @@
 
 use super::*;
 use crate::commitments::CommitmentStatus;
-use crate::errors::Error;
+use crate::errors::{Error, ProviderError};
 use crate::reputation::{project_v1_to_v2, Reputation, ReputationKey, ReputationV2};
 use crate::upgrade::{UpgradeKey, MAX_MIGRATION_BATCH};
-use soroban_sdk::testutils::{Address as _, Ledger};
+use soroban_sdk::testutils::{Address as _, Events, Ledger};
 use soroban_sdk::{vec, Address, BytesN, Env, Vec};
 
 /// A Wasm hash that is well-formed but not uploaded. Only used on paths that must
@@ -293,14 +293,14 @@ fn test_pin_provider_implementation_succeeds_and_emits_event() {
     let hash = dummy_wasm_hash(&f.env);
 
     f.client.pin_provider_implementation(&hash);
-    assert_eq!(f.client.get_provider_implementation(), Some(hash.clone()));
 
-    // The pin is announced so off-chain monitors can detect drift.
+    // The pin is announced so off-chain monitors can detect drift. Capture
+    // events from the pin invocation before any follow-up call resets them.
     let events = f.env.events().all();
-    let pinned = events
-        .iter()
-        .any(|(_, topics, _)| topics.len() >= 1);
+    let pinned = events.iter().any(|(_, topics, _)| !topics.is_empty());
     assert!(pinned, "expected provider_implementation_pinned event");
+
+    assert_eq!(f.client.get_provider_implementation(), Some(hash));
 }
 
 #[test]
@@ -325,7 +325,7 @@ fn test_pin_provider_implementation_rejects_conflicting_hash() {
         .try_pin_provider_implementation(&other_wasm_hash(&f.env))
         .unwrap_err()
         .unwrap();
-    assert_eq!(err, Error::ProviderImplementationMismatch.into());
+    assert_eq!(err, ProviderError::ProviderImplementationMismatch.into());
     // The original pin is untouched.
     assert_eq!(f.client.get_provider_implementation(), Some(hash));
 }
@@ -347,7 +347,7 @@ fn test_verify_provider_implementation_fails_closed_when_unpinned() {
         .try_verify_provider_implementation(&dummy_wasm_hash(&f.env))
         .unwrap_err()
         .unwrap();
-    assert_eq!(err, Error::ProviderImplementationNotPinned.into());
+    assert_eq!(err, ProviderError::ProviderImplementationNotPinned.into());
 }
 
 #[test]
@@ -370,7 +370,7 @@ fn test_verify_provider_implementation_rejects_code_drift() {
         .try_verify_provider_implementation(&other_wasm_hash(&f.env))
         .unwrap_err()
         .unwrap();
-    assert_eq!(err, Error::ProviderImplementationMismatch.into());
+    assert_eq!(err, ProviderError::ProviderImplementationMismatch.into());
 }
 
 #[test]
@@ -385,7 +385,7 @@ fn test_upgrade_rejects_unsupported_provider_implementation() {
         .try_upgrade(&other_wasm_hash(&f.env), &SCHEMA_VERSION_V2)
         .unwrap_err()
         .unwrap();
-    assert_eq!(err, Error::UnsupportedProviderUpgrade.into());
+    assert_eq!(err, ProviderError::UnsupportedProviderUpgrade.into());
     assert_eq!(f.client.schema_version(), SCHEMA_VERSION_V1);
 }
 
@@ -395,20 +395,59 @@ fn test_rejected_provider_upgrade_quarantines_new_deployment() {
     f.client
         .pin_provider_implementation(&dummy_wasm_hash(&f.env));
 
-    let err = f
+    // Recording the rejection must happen in a successful invocation: a panic
+    // would roll the quarantine marker back with the failed transaction.
+    let compatible = f
         .client
-        .try_upgrade(&other_wasm_hash(&f.env), &SCHEMA_VERSION_V2)
-        .unwrap_err()
-        .unwrap();
-    assert_eq!(err, Error::UnsupportedProviderUpgrade.into());
+        .verify_provider_upgrade(&other_wasm_hash(&f.env), &f.timelock);
+    assert!(!compatible);
+    assert!(f.client.is_provider_quarantined());
 
-    // The incompatible deployment is quarantined: further attempts fail closed.
+    // A later transaction sees the persisted quarantine and fails closed before
+    // any executable swap is attempted.
+    f.env.ledger().with_mut(|l| l.sequence_number += 1);
+    assert!(f.client.is_provider_quarantined());
     let err = f
         .client
         .try_upgrade(&other_wasm_hash(&f.env), &SCHEMA_VERSION_V2)
         .unwrap_err()
         .unwrap();
-    assert_eq!(err, Error::ProviderQuarantined.into());
+    assert_eq!(err, ProviderError::ProviderQuarantined.into());
+}
+
+#[test]
+fn test_quarantine_survives_a_later_transaction() {
+    let f = setup();
+    let pinned = dummy_wasm_hash(&f.env);
+    f.client.pin_provider_implementation(&pinned);
+
+    // Incompatible candidate is rejected and quarantined in a committed call.
+    assert!(!f
+        .client
+        .verify_provider_upgrade(&other_wasm_hash(&f.env), &f.timelock));
+
+    // Advance to a separate transaction/ledger and read the marker directly
+    // from contract storage, proving the write was not rolled back.
+    f.env.ledger().with_mut(|l| {
+        l.sequence_number += 10;
+        l.timestamp += 100;
+    });
+    let quarantined = f.env.as_contract(&f.contract_id, || {
+        f.env
+            .storage()
+            .instance()
+            .has(&UpgradeKey::ProviderQuarantined)
+    });
+    assert!(quarantined);
+    assert!(f.client.is_provider_quarantined());
+
+    // Even the originally pinned hash is now blocked by the quarantine.
+    let err = f
+        .client
+        .try_upgrade(&pinned, &SCHEMA_VERSION_V2)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ProviderError::ProviderQuarantined.into());
 }
 
 #[test]
@@ -432,10 +471,15 @@ fn test_quarantine_preserves_existing_pact_exit_procedures() {
 
     f.client
         .pin_provider_implementation(&dummy_wasm_hash(&f.env));
-    let _ = f
+    assert!(!f
+        .client
+        .verify_provider_upgrade(&other_wasm_hash(&f.env), &f.timelock));
+    let err = f
         .client
         .try_upgrade(&other_wasm_hash(&f.env), &SCHEMA_VERSION_V2)
-        .unwrap_err();
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ProviderError::ProviderQuarantined.into());
 
     // Existing accepted pacts remain readable and can still be exited.
     let commitment = f.client.get_commitment(&id);
@@ -454,7 +498,7 @@ fn test_duplicate_and_stale_upgrade_attempts_are_rejected() {
     // A stale schema version is rejected before any swap.
     let err = f
         .client
-        .try_upgrade(&hash, &SCHEMA_VERSION_V1 - 1)
+        .try_upgrade(&hash, &(SCHEMA_VERSION_V1 - 1))
         .unwrap_err()
         .unwrap();
     assert_eq!(err, Error::UnsupportedSchemaVersion.into());
